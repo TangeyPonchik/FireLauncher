@@ -57,22 +57,44 @@ MODRINTH_API = "https://mod.mcimirror.top/modrinth/v2"
 MODRINTH_FALLBACK = "https://api.modrinth.com/v2"
 GITHUB_REPO = "TangeyPonchik/FireLauncher"
 
-LAUNCHER_CHANGELOG = """
-🔥 FireLauncher v2.5.4 (FULL RELEASE)
+VERSION_MANIFEST_URL = "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json"
+VERSION_CACHE_FILE = os.path.join(BASE_DIR, "version_manifest_cache.json")
+VERSION_CACHE_TTL = 6 * 3600
 
-Что нового (включая пре-релизы v2.5.0 - v2.5.3):
-- Добавлены Инстансы: можно создавать отдельные папки под каждую сборку.
-- Безопасность: токен Ely.by теперь шифруется через Windows DPAPI.
-- Улучшен поиск модов: добавлен Fallback на официальный API Modrinth.
-- Проверка ZIP-сигнатуры .jar перед сохранением (защита от битых файлов).
-- Защита от zip-slip при импорте модпаков (безопасная распаковка).
-- Умная починка: перекачивает битые файлы без удаления всей папки версии.
-- Статистика: таймер игры больше не учитывает время дважды.
-- Исправлены "танцующие" выпадающие списки версий.
-- Убрана анимация появления окна (вызывала краши и вылеты).
-- Окно обновлений больше не крашит лаунчер при закрытии.
-- НОВОЕ: Полностью переписан прогресс-бар. Теперь он плавно ползёт 
-  при скачивании и проверке файлов, а не стоит на месте.
+# FIX: проверка обновлений больше не стартует на 2-й секунде
+UPDATE_CHECK_DELAY_MS = 45_000
+
+# FIX: явные цвета выпадающего списка (нативный tkinter.Menu сам тёмным не станет)
+DROPDOWN_KW = {
+    "dropdown_fg_color": CARD_BG,
+    "dropdown_hover_color": "#3a3a3a",
+    "dropdown_text_color": TEXT,
+    "dropdown_font": ("Segoe UI", 13),
+    "dynamic_resizing": False,
+}
+
+LAUNCHER_CHANGELOG = """
+🔥 FireLauncher (сборка 2.5.5)
+
+Исправления интерфейса:
+- Строка выбора версии больше не пустая при старте: список берётся
+  из локальной папки и кэша сразу, сеть грузится в фоне.
+- Выпадающий список больше не "танцует" и не белеет: ему заданы
+  явные тёмные цвета, автоподстройка ширины отключена.
+- Убрана пульсация кнопки "ИГРАТЬ": она дёргала отрисовку на каждом кадре.
+- Список версий перестраивается только при реальном изменении.
+- Поиск версии с задержкой: меню не дёргается на каждый символ.
+
+Работа без интернета:
+- Список версий кэшируется на диск, при старте работает офлайн.
+- У всех сетевых запросов появились таймауты, приложение не зависает.
+- Проверка обновлений больше не мешает первым минутам работы.
+- Понятные сообщения вместо молчаливого зависания при обрыве сети.
+
+Надёжность:
+- Прогресс установки считается по реальным данным загрузчика.
+- Исправлены гонки состояний "установка / игра запущена".
+- Корректное определение Java для старых и новых версий.
 """
 
 # ---------- Токен: DPAPI / fallback ----------
@@ -163,11 +185,12 @@ def looks_like_jar(path: str) -> bool:
 
 def download_file(url: str, dest: str, timeout: int = 30, expected_sha512: str = None):
     h = hashlib.sha512() if expected_sha512 else None
-    r = requests.get(url, stream=True, timeout=timeout,
+    r = requests.get(url, stream=True, timeout=(5, timeout),
                      headers={"User-Agent": "FireLauncher/2.5.4"})
     r.raise_for_status()
     total = 0
-    with open(dest, "wb") as f:
+    tmp = dest + ".part"
+    with open(tmp, "wb") as f:
         for chunk in r.iter_content(8192):
             if not chunk:
                 continue
@@ -177,17 +200,33 @@ def download_file(url: str, dest: str, timeout: int = 30, expected_sha512: str =
             total += len(chunk)
     if h and expected_sha512 and h.hexdigest().lower() != expected_sha512.lower():
         try:
-            os.remove(dest)
+            os.remove(tmp)
         except Exception:
             pass
         raise ValueError("sha512 не совпал")
+    os.replace(tmp, dest)
     return total
+
+def version_sort_key(entry):
+    """Сортировка строго по дате выпуска, новые сверху.
+
+    entry — tuple(display, real_id, release_time_iso).
+    Никаких приоритетов у релизов: только дата.
+    """
+    _display, _real_id, release_time = entry
+    if not release_time:
+        return 0.0
+    try:
+        return time.mktime(time.strptime(release_time[:19], "%Y-%m-%dT%H:%M:%S"))
+    except Exception:
+        return 0.0
+
 
 class FireLauncher(ctk.CTk):
     def __init__(self):
         super().__init__()
-        
-        self.current_version = "2.5.4"
+
+        self.current_version = "2.5.5"
         self.title(f"FireLauncher v{self.current_version}")
         self.geometry("1150x800")
         self.minsize(1050, 700)
@@ -199,8 +238,9 @@ class FireLauncher(ctk.CTk):
 
         self.selected_version = ctk.StringVar(value="")
         self.version_dict = {}
+        self.version_times = {}
         self.filtered_versions_list = []
-        
+
         self.is_installing = False
         self.current_account = None
         self.minecraft_dir = DEFAULT_MINECRAFT_DIR
@@ -227,6 +267,16 @@ class FireLauncher(ctk.CTk):
         self._current_frame_name = None
         self._instances = {}
 
+        # FIX: защита от одновременного запуска одних и тех же фоновых задач
+        self._jobs_lock = threading.Lock()
+        self._busy_jobs = set()
+
+        # FIX: один список версий -> без "танца" при каждом изменении
+        self._last_play_values = None
+        self._last_build_values = None
+        self._search_timer = None
+        self._versions_loaded = False
+
         os.makedirs(INSTANCES_DIR, exist_ok=True)
 
         self._build_sidebar()
@@ -236,12 +286,33 @@ class FireLauncher(ctk.CTk):
 
         self._load_instances()
         self._load_config()
-        
-        self.after(100, lambda: threading.Thread(target=self._load_versions, daemon=True).start())
 
-        self.after(1000, self._pulse_play_button)
+        # FIX: сначала показываем локальные версии, только потом идём в сеть
+        self._show_local_versions_immediately()
+        self.run_job("versions", self._load_versions_worker)
+
         self.after(500, self._tick_ui)
-        self.after(2000, self._check_github_updates)
+        self.after(UPDATE_CHECK_DELAY_MS, self._check_github_updates)
+
+    # ---------- Фоновые задачи ----------
+    def run_job(self, name, fn, *args, **kwargs):
+        """Запускает фоновую задачу; повторный запуск той же задачи игнорируется."""
+        with self._jobs_lock:
+            if name in self._busy_jobs:
+                return False
+            self._busy_jobs.add(name)
+
+        def wrapper():
+            try:
+                fn(*args, **kwargs)
+            except Exception as e:
+                print(f"[job:{name}] {e}")
+            finally:
+                with self._jobs_lock:
+                    self._busy_jobs.discard(name)
+
+        threading.Thread(target=wrapper, daemon=True).start()
+        return True
 
     # ---------- Инстансы ----------
     def _load_instances(self):
@@ -251,6 +322,19 @@ class FireLauncher(ctk.CTk):
                 p = os.path.join(INSTANCES_DIR, name)
                 if os.path.isdir(p):
                     self._instances[name] = p
+
+    def _refresh_instance_menu(self):
+        names = list(self._instances.keys())
+        cur = self._current_instance_name()
+        if cur not in names:
+            names.append(cur)
+        if hasattr(self, "instance_menu"):
+            try:
+                self.instance_menu.configure(values=names)
+            except Exception:
+                pass
+        if hasattr(self, "instance_var"):
+            self.instance_var.set(cur)
 
     def _current_instance_name(self):
         for n, p in self._instances.items():
@@ -262,22 +346,27 @@ class FireLauncher(ctk.CTk):
         path = self._instances.get(name)
         if not path:
             return
+        if self.is_game_running or self.is_installing:
+            self._show_toast("Сначала дождитесь завершения игры")
+            self._refresh_instance_menu()
+            return
         self.minecraft_dir = path
         os.makedirs(self.minecraft_dir, exist_ok=True)
         if hasattr(self, "folder_label"):
             self.folder_label.configure(text=self.minecraft_dir)
-        if hasattr(self, "instance_menu"):
-            self.instance_var.set(name)
         self._save_config()
-        self._load_versions()
+        self._show_local_versions_immediately()
+        self.run_job("versions", self._load_versions_worker)
 
     def _create_instance(self):
         dlg = ctk.CTkToplevel(self)
         dlg.title("Новый инстанс")
         dlg.geometry("400x160")
         dlg.configure(fg_color=BG_DARK)
+        dlg.transient(self)
         dlg.grab_set()
-        entry = ctk.CTkEntry(dlg, placeholder_text="Имя инстанса", width=340)
+        entry = ctk.CTkEntry(dlg, placeholder_text="Имя инстанса", width=340,
+                             fg_color=SIDEBAR, border_width=0)
         entry.pack(pady=20, padx=20)
 
         def ok():
@@ -286,54 +375,52 @@ class FireLauncher(ctk.CTk):
             if not name:
                 return
             safe_name = re.sub(r"[^a-zA-Z0-9_\- ]", "", name).strip()
-            if not safe_name:
+            if not safe_name or safe_name in ("Default", "Custom"):
                 return
             path = os.path.join(INSTANCES_DIR, safe_name)
             if os.path.exists(path):
+                self._show_toast("Такой инстанс уже есть")
                 return
             os.makedirs(path, exist_ok=True)
             self._load_instances()
+            self._refresh_instance_menu()
             self._switch_instance(safe_name)
 
-        ctk.CTkButton(dlg, text="Создать", command=ok, fg_color=ACCENT).pack()
+        ctk.CTkButton(dlg, text="Создать", command=ok, fg_color=ACCENT,
+                      hover_color=ACCENT_H, width=140, height=36).pack()
+        dlg.after(300, entry.focus_set)
 
     def _delete_instance(self):
         name = self._current_instance_name()
         if name in ("Default", "Custom"):
+            self._show_toast("Этот инстанс удалить нельзя")
+            return
+        if self.is_game_running or self.is_installing:
             return
         path = self._instances.get(name)
         if not path or not os.path.isdir(path):
             return
-        if self.is_game_running:
-            return
         shutil.rmtree(path, ignore_errors=True)
         self._load_instances()
+        self._refresh_instance_menu()
         self._switch_instance("Default")
 
     # ---------- Анимации ----------
     def _pulse_play_button(self):
-        if self.is_game_running or self.is_installing:
-            return
-        self._pulse_step += 1
-        val = (math.sin(self._pulse_step / 10.0) + 1) / 2
-        r = int(255 * val + 138 * (1 - val))
-        g = int(87 * val + 42 * (1 - val))
-        b = int(34 * val + 10 * (1 - val))
-        try:
-            self.play_btn.configure(fg_color=f"#{r:02x}{g:02x}{b:02x}")
-        except Exception:
-            pass
-        self.after(50, self._pulse_play_button)
+        # FIX: оставлено как заглушка, чтобы старые вызовы не падали.
+        # Пульсация убрана: она вызывала постоянную перерисовку окна.
+        return
 
     def _animate_progress(self):
         try:
             if not self.progress_bar.winfo_ismapped():
+                self._progress_animating = False
                 return
             current = self.progress_bar.get()
             target = self._progress_target
             if abs(current - target) > 0.005:
                 self.progress_bar.set(current + (target - current) * 0.15)
-                self.after(16, self._animate_progress)
+                self.after(33, self._animate_progress)
             else:
                 self.progress_bar.set(target)
                 self._progress_animating = False
@@ -419,22 +506,23 @@ class FireLauncher(ctk.CTk):
                                          placeholder_text="Поиск версии", width=150, height=30,
                                          fg_color="#121212", border_width=0)
         self.search_entry.pack(side="left", padx=(0, 10))
+        # FIX: поиск с задержкой, чтобы меню не перестраивалось на каждый символ
         self.search_var.trace_add("write", self._filter_search)
 
+        # FIX: явные тёмные цвета + фиксированная ширина = список больше не белеет
         self.version_menu = ctk.CTkOptionMenu(left_bottom, variable=self.selected_version,
                                               values=["Загрузка..."], width=180, height=30,
                                               fg_color="#2c2c2c", button_color=ACCENT,
-                                              command=self._on_version_change)
+                                              button_hover_color=ACCENT_H,
+                                              text_color=TEXT, anchor="w",
+                                              command=self._on_version_change, **DROPDOWN_KW)
         self.version_menu.pack(side="left")
 
         center_bottom = ctk.CTkFrame(bottom_frame, fg_color="transparent")
         center_bottom.pack(side="left", fill="both", expand=True, padx=10, pady=10)
         self.progress_label = ctk.CTkLabel(center_bottom, text="", font=("Segoe UI", 11), text_color=MUTED)
-        self.progress_label.pack(anchor="center", pady=(5, 2))
         self.progress_bar = ctk.CTkProgressBar(center_bottom, width=200, height=10, progress_color=ACCENT)
         self.progress_bar.set(0)
-        self.progress_bar.pack(anchor="center")
-        self.progress_bar.pack_forget()
 
         right_bottom = ctk.CTkFrame(bottom_frame, fg_color="transparent")
         right_bottom.pack(side="right", padx=15, pady=15, fill="y")
@@ -465,7 +553,9 @@ class FireLauncher(ctk.CTk):
         self.build_version_var = ctk.StringVar(value="")
         self.build_version_menu = ctk.CTkOptionMenu(build_frame, variable=self.build_version_var,
                                                     values=["Загрузка..."], width=250, height=35,
-                                                    fg_color="#1e1e1e", button_color=ACCENT)
+                                                    fg_color="#1e1e1e", button_color=ACCENT,
+                                                    button_hover_color=ACCENT_H,
+                                                    text_color=TEXT, anchor="w", **DROPDOWN_KW)
         self.build_version_menu.pack(anchor="w", pady=(5, 20))
 
         btn_frame = ctk.CTkFrame(build_frame, fg_color="transparent")
@@ -576,7 +666,9 @@ class FireLauncher(ctk.CTk):
         self.instance_menu = ctk.CTkOptionMenu(inst_frame, variable=self.instance_var,
                                                values=list(self._instances.keys()) or ["Default"],
                                                width=250, height=35, fg_color="#1e1e1e",
-                                               button_color=ACCENT, command=self._switch_instance)
+                                               button_color=ACCENT, button_hover_color=ACCENT_H,
+                                               text_color=TEXT, anchor="w",
+                                               command=self._switch_instance, **DROPDOWN_KW)
         self.instance_menu.pack(side="left", padx=(0, 10))
         ctk.CTkButton(inst_frame, text="+ Новый", fg_color="#4f8cff", hover_color="#3a75e6",
                       width=100, height=35, command=self._create_instance).pack(side="left", padx=(0, 10))
@@ -624,6 +716,8 @@ class FireLauncher(ctk.CTk):
 
     # ---------- Навигация ----------
     def _show_frame(self, name):
+        if name not in self.frames:
+            return
         for frame in self.frames.values():
             frame.grid_forget()
         self.frames[name].grid(row=0, column=1, sticky="nsew", padx=30, pady=30)
@@ -655,13 +749,164 @@ class FireLauncher(ctk.CTk):
         self.after(1000, self._tick_ui)
 
     # ---------- Версии ----------
-    def _filter_search(self, *args):
-        query = self.search_var.get().lower()
-        if not query:
-            self.version_menu.configure(values=self.filtered_versions_list or ["Загрузка..."])
+    def _read_version_cache(self):
+        try:
+            if not os.path.exists(VERSION_CACHE_FILE):
+                return None
+            if time.time() - os.path.getmtime(VERSION_CACHE_FILE) > VERSION_CACHE_TTL:
+                return None
+            with open(VERSION_CACHE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list) and data:
+                return data
+        except Exception:
+            pass
+        return None
+
+    def _write_version_cache(self, entries):
+        try:
+            with open(VERSION_CACHE_FILE, "w", encoding="utf-8") as f:
+                json.dump(entries, f)
+        except Exception:
+            pass
+
+    def _scan_local_versions(self):
+        result = {}
+        local_dir = os.path.join(self.minecraft_dir, "versions")
+        if not os.path.isdir(local_dir):
+            return result
+        try:
+            folders = sorted(os.listdir(local_dir))
+        except Exception:
+            return result
+        for folder in folders:
+            json_path = os.path.join(local_dir, folder, f"{folder}.json")
+            if not os.path.isfile(json_path):
+                continue
+            low = folder.lower()
+            if any(x in low for x in ("fabric", "forge", "quilt", "neoforge", "optifine")):
+                result[folder] = folder
+        return result
+
+    def _show_local_versions_immediately(self):
+        """FIX: строка выбора версии заполняется мгновенно, без ожидания сети."""
+        try:
+            cached = self._read_version_cache() or []
+            local = self._scan_local_versions()
+            self._set_versions(cached, local, False)
+        except Exception as e:
+            print(f"[local versions] {e}")
+
+    def _load_versions_worker(self):
+        # 1) мгновенно показываем то, что есть локально / в кэше
+        cached = self._read_version_cache()
+        local = self._scan_local_versions()
+        if cached or local:
+            self.after(0, lambda: self._set_versions(cached or [], local, False))
+
+        # 2) сеть — только если кэш протух или пуст
+        entries = cached
+        if entries is None:
+            try:
+                entries = self._fetch_manifest()
+            except Exception as e:
+                print(f"[versions] {e}")
+                entries = None
+
+        if entries:
+            local = self._scan_local_versions()
+            self.after(0, lambda: self._set_versions(entries, local, True))
+        elif not cached and not local:
+            self.after(0, self._versions_failed)
+
+    def _fetch_manifest(self):
+        """Свой запрос с коротким таймаутом + кэш на диске."""
+        r = requests.get(VERSION_MANIFEST_URL, timeout=(4, 10),
+                         headers={"User-Agent": "FireLauncher/2.5.4"})
+        r.raise_for_status()
+        versions = r.json().get("versions", [])
+        # FIX: сохраняем releaseTime — по нему и сортируем список
+        entries = [{"id": v["id"], "type": v["type"],
+                    "releaseTime": v.get("releaseTime", "")} for v in versions]
+        self._write_version_cache(entries)
+        return entries
+
+    def _versions_failed(self):
+        self.desc_label.configure(text="Не удалось получить список версий (нет сети?). "
+                                       "Доступны сохранённые версии.",
+                                  text_color="#ff5c5c")
+
+    def _set_versions(self, entries, local_map, from_network):
+        vd = {}
+        times = {}
+        for v in entries:
+            vid = v.get("id", "")
+            vtype = v.get("type", "")
+            rt = v.get("releaseTime", "")
+            if vtype == "release":
+                vd[vid] = vid
+                times[vid] = rt
+            elif vtype == "snapshot":
+                key = f"{vid} (Snapshot)"
+                vd[key] = vid
+                times[key] = rt
+        for display, real in local_map.items():
+            if real not in vd.values():
+                vd[display] = real
+                times[display] = ""
+
+        if not vd:
+            self._versions_failed()
             return
-        filtered = [v for v in self.filtered_versions_list if query in v.lower()]
-        self.version_menu.configure(values=filtered or ["Ничего не найдено"])
+
+        self.version_dict = vd
+        self.version_times = times
+        self._versions_loaded = True
+        self._apply_filters()
+
+        if self._saved_version and self._saved_version in self.filtered_versions_list:
+            self.selected_version.set(self._saved_version)
+            self._saved_version = ""
+        else:
+            cur = self.selected_version.get()
+            if not cur and self.filtered_versions_list:
+                self.selected_version.set(self.filtered_versions_list[0])
+        self._on_version_change(self.selected_version.get())
+
+        if from_network:
+            self.desc_label.configure(text="Выберите версию и нажмите Играть.",
+                                      text_color=MUTED)
+
+    def _filter_search(self, *args):
+        """FIX: задержка, чтобы меню не перестраивалось на каждый символ."""
+        if self._search_timer is not None:
+            try:
+                self.after_cancel(self._search_timer)
+            except Exception:
+                pass
+        self._search_timer = self.after(150, self._apply_search)
+
+    def _apply_search(self):
+        self._search_timer = None
+        query = self.search_var.get().strip().lower()
+        base = self.filtered_versions_list or ["Загрузка..."]
+        if query:
+            vals = [v for v in base if query in v.lower()] or ["Ничего не найдено"]
+        else:
+            vals = base
+        self._set_menu_values(self.version_menu, "_last_play_values", vals)
+
+    @staticmethod
+    def _set_menu_values(menu, cache_attr, values):
+        """Нет изменений — нет configure(values=...): главная защита от 'танца'."""
+        values = list(values) if values else ["—"]
+        if getattr(menu, cache_attr, None) == values:
+            return
+        setattr(menu, cache_attr, values)
+        try:
+            menu.configure(values=values)
+        except Exception:
+            pass
 
     def _on_version_change(self, choice):
         if not choice or choice not in self.version_dict:
@@ -669,37 +914,6 @@ class FireLauncher(ctk.CTk):
         else:
             self.play_btn.configure(state="normal")
         self._save_config()
-
-    def _load_versions(self):
-        try:
-            versions = minecraft_launcher_lib.utils.get_version_list()
-            self.version_dict = {}
-            for v in versions:
-                if v["type"] == "release":
-                    self.version_dict[v["id"]] = v["id"]
-                elif v["type"] == "snapshot":
-                    self.version_dict[f"{v['id']} (Snapshot)"] = v["id"]
-
-            local_dir = os.path.join(self.minecraft_dir, "versions")
-            if os.path.exists(local_dir):
-                for folder in os.listdir(local_dir):
-                    if any(x in folder.lower() for x in ("fabric", "forge", "quilt")):
-                        json_path = os.path.join(local_dir, folder, f"{folder}.json")
-                        if os.path.exists(json_path) and folder not in self.version_dict.values():
-                            self.version_dict[folder] = folder
-
-            if not self.version_dict:
-                self.after(0, lambda: self.desc_label.configure(
-                    text="Не удалось загрузить список версий (сеть?)", text_color="#ff5c5c"))
-                return
-
-            self._apply_filters()
-            if self._saved_version and self._saved_version in self.filtered_versions_list:
-                self.after(0, lambda: self.selected_version.set(self._saved_version))
-        except Exception as e:
-            err = str(e) or "Неизвестная ошибка"
-            self.after(0, lambda: self.desc_label.configure(
-                text=f"Ошибка версий: {err}", text_color="#ff5c5c"))
 
     def _apply_filters(self):
         show_rel = self.show_releases_var.get()
@@ -713,7 +927,8 @@ class FireLauncher(ctk.CTk):
         new_list = []
         for display, real_id in self.version_dict.items():
             is_snap = "Snapshot" in display
-            is_mod = any(x in real_id.lower() for x in ("fabric", "forge", "quilt"))
+            is_mod = any(x in real_id.lower()
+                         for x in ("fabric", "forge", "quilt", "neoforge"))
             is_rel = not is_snap and not is_mod
             if (is_rel and show_rel) or (is_snap and show_snap) or (is_mod and show_mod):
                 new_list.append(display)
@@ -721,14 +936,20 @@ class FireLauncher(ctk.CTk):
         if not new_list:
             return
 
+        # FIX: сортировка по дате выпуска. Порядок из манифеста Mojang —
+        # уже правильный, поэтому равные/пустые даты остаются на месте (stable sort).
+        times = getattr(self, "version_times", {})
+        new_list.sort(key=lambda d: version_sort_key((d, self.version_dict.get(d, ""),
+                                                      times.get(d, ""))), reverse=True)
+
         if new_list == self.filtered_versions_list:
             return
-            
+
         self.filtered_versions_list = new_list
 
-        self.version_menu.configure(values=self.filtered_versions_list)
+        self._set_menu_values(self.version_menu, "_last_play_values", new_list)
         if hasattr(self, "build_version_menu"):
-            self.build_version_menu.configure(values=self.filtered_versions_list)
+            self._set_menu_values(self.build_version_menu, "_last_build_values", new_list)
 
         cur = self.selected_version.get()
         if cur not in self.filtered_versions_list:
@@ -758,7 +979,8 @@ class FireLauncher(ctk.CTk):
             if hasattr(self, "instance_var"):
                 self.instance_var.set(self._current_instance_name())
             self._save_config()
-            self._load_versions()
+            self._show_local_versions_immediately()
+            self.run_job("versions", self._load_versions_worker)
 
     def _open_minecraft_dir(self):
         try:
@@ -770,6 +992,7 @@ class FireLauncher(ctk.CTk):
             pass
 
     def _save_config(self):
+        self._save_timer = None
         config = {
             "version": self.selected_version.get(),
             "minecraft_dir": self.minecraft_dir,
@@ -803,7 +1026,7 @@ class FireLauncher(ctk.CTk):
                     "uuid": config.get("uuid", ""),
                     "token": load_token(),
                 }
-                self.after(0, lambda: self.user_label.configure(text=self.current_account["username"]))
+                self.user_label.configure(text=self.current_account["username"])
                 self._download_avatar(self.current_account["username"])
 
             if config.get("minecraft_dir"):
@@ -838,27 +1061,23 @@ class FireLauncher(ctk.CTk):
             self.acc_status.configure(text="Заполни логин и пароль", text_color="#ff5c5c")
             return
         self.acc_status.configure(text="Вход...", text_color=MUTED)
-        threading.Thread(target=self._ely_login_thread, args=(username, password), daemon=True).start()
+        self.run_job("login", self._ely_login_thread, username, password)
 
     def _ely_login_thread(self, username, password):
         try:
             r = requests.post(ELY_AUTH_URL, json={
                 "username": username, "password": password,
                 "clientToken": "firelauncher", "requestUser": True,
-            }, timeout=15)
+            }, timeout=(5, 15))
             if r.status_code == 200:
                 data = r.json()
                 profile = data.get("selectedProfile", {}) or {}
-                self.current_account = {
+                account = {
                     "username": profile.get("name", username),
                     "uuid": profile.get("id", ""),
                     "token": data.get("accessToken", "0"),
                 }
-                self.after(0, lambda: self.user_label.configure(text=self.current_account["username"]))
-                self.after(0, lambda: self.acc_status.configure(text="Успешный вход!", text_color="#3ddc84"))
-                self._download_avatar(self.current_account["username"])
-                self._save_config()
-                self.after(0, lambda: self._show_frame("play"))
+                self.after(0, lambda: self._apply_account(account))
             else:
                 try:
                     err = r.json().get("errorMessage", "Неверный логин")
@@ -866,7 +1085,18 @@ class FireLauncher(ctk.CTk):
                     err = f"HTTP {r.status_code}"
                 self.after(0, lambda: self.acc_status.configure(text=err, text_color="#ff5c5c"))
         except Exception as e:
-            self.after(0, lambda: self.acc_status.configure(text=f"Ошибка: {e}", text_color="#ff5c5c"))
+            msg = str(e) or "нет соединения"
+            self.after(0, lambda: self.acc_status.configure(
+                text=f"Ошибка входа: {msg}", text_color="#ff5c5c"))
+
+    def _apply_account(self, account):
+        self.current_account = account
+        self.user_label.configure(text=account["username"])
+        self.acc_status.configure(text="Успешный вход!", text_color="#3ddc84")
+        self.ely_pass.delete(0, "end")
+        self._download_avatar(account["username"])
+        self._save_config()
+        self._show_frame("play")
 
     def _download_avatar(self, nickname):
         def fetch():
@@ -877,14 +1107,21 @@ class FireLauncher(ctk.CTk):
                 )
                 with urllib.request.urlopen(req, timeout=8) as resp:
                     data = resp.read(2 * 1024 * 1024)
-                img = Image.open(BytesIO(data))
+                img = Image.open(BytesIO(data)).convert("RGBA")
                 head = img.crop((8, 8, 16, 16)).resize((64, 64), Image.Resampling.NEAREST)
-                ctk_img = ctk.CTkImage(light_image=head, dark_image=head, size=(48, 48))
-                self.avatar_image = ctk_img
-                self.after(0, lambda: self.avatar_label.configure(image=ctk_img, text=""))
+                # CTkImage создаём в главном потоке
+                self.after(0, lambda: self._apply_avatar(head))
             except Exception:
                 pass
-        threading.Thread(target=fetch, daemon=True).start()
+        self.run_job(f"avatar:{nickname}", fetch)
+
+    def _apply_avatar(self, pil_img):
+        try:
+            ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(48, 48))
+            self.avatar_image = ctk_img
+            self.avatar_label.configure(image=ctk_img, text="")
+        except Exception:
+            pass
 
     def _change_skin(self):
         if not self.current_account:
@@ -895,22 +1132,27 @@ class FireLauncher(ctk.CTk):
         if not path:
             return
         self.acc_status.configure(text="Загрузка скина...", text_color=MUTED)
+        account = dict(self.current_account)
 
         def upload():
             try:
                 with open(path, "rb") as f:
-                    files = {"skin": f}
-                    headers = {"Authorization": f"Bearer {self.current_account['token']}"}
-                    r = requests.post(f"{ELY_SKIN_URL}/{self.current_account['uuid']}",
-                                      headers=headers, files=files, timeout=30)
+                    r = requests.post(f"{ELY_SKIN_URL}/{account['uuid']}",
+                                      headers={"Authorization": f"Bearer {account['token']}"},
+                                      files={"skin": f}, timeout=(5, 30))
                 if r.status_code == 200:
-                    self.after(0, lambda: self.acc_status.configure(text="Скин обновлён!", text_color="#3ddc84"))
-                    self._download_avatar(self.current_account["username"])
+                    self.after(0, lambda: self.acc_status.configure(
+                        text="Скин обновлён!", text_color="#3ddc84"))
+                    self._download_avatar(account["username"])
                 else:
-                    self.after(0, lambda: self.acc_status.configure(text=f"Ошибка: {r.status_code}", text_color="#ff5c5c"))
+                    code = r.status_code
+                    self.after(0, lambda: self.acc_status.configure(
+                        text=f"Ошибка: {code}", text_color="#ff5c5c"))
             except Exception as e:
-                self.after(0, lambda: self.acc_status.configure(text=f"Ошибка: {e}", text_color="#ff5c5c"))
-        threading.Thread(target=upload, daemon=True).start()
+                msg = str(e) or "нет соединения"
+                self.after(0, lambda: self.acc_status.configure(
+                    text=f"Ошибка: {msg}", text_color="#ff5c5c"))
+        self.run_job("skin", upload)
 
     # ---------- Модпаки / лоадеры ----------
     def _import_modpack(self):
@@ -918,106 +1160,123 @@ class FireLauncher(ctk.CTk):
                                           filetypes=[("Modpacks", "*.mrpack *.zip")])
         if not path:
             return
+        if self.is_installing or self.is_game_running:
+            self._show_toast("Дождитесь завершения текущей операции")
+            return
+        self.is_installing = True
         self.build_status.configure(text=f"Импорт {os.path.basename(path)}...", text_color=MUTED)
+        self.run_job("modpack", self._import_modpack_thread, path)
 
-        def import_thread():
-            try:
-                with tempfile.TemporaryDirectory() as temp_dir:
-                    with zipfile.ZipFile(path, "r") as z:
-                        safe_extract_zip(z, temp_dir)
+    def _import_modpack_thread(self, path):
+        try:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                with zipfile.ZipFile(path, "r") as z:
+                    safe_extract_zip(z, temp_dir)
 
-                    if path.endswith(".mrpack"):
-                        manifest_path = os.path.join(temp_dir, "modrinth.index.json")
-                        if not os.path.exists(manifest_path):
-                            raise Exception("Не найден modrinth.index.json")
-                        with open(manifest_path, "r", encoding="utf-8") as f:
-                            manifest = json.load(f)
+                if path.lower().endswith(".mrpack"):
+                    manifest_path = os.path.join(temp_dir, "modrinth.index.json")
+                    if not os.path.exists(manifest_path):
+                        raise Exception("Не найден modrinth.index.json")
+                    with open(manifest_path, "r", encoding="utf-8") as f:
+                        manifest = json.load(f)
 
-                        deps = manifest.get("dependencies", {})
-                        game_ver = deps.get("minecraft")
-                        if not game_ver:
-                            raise Exception("В манифесте нет версии Minecraft")
-                        loader = "fabric" if "fabric-loader" in deps else ("forge" if "forge" in deps else None)
+                    deps = manifest.get("dependencies", {})
+                    game_ver = deps.get("minecraft")
+                    if not game_ver:
+                        raise Exception("В манифесте нет версии Minecraft")
+                    loader = "fabric" if "fabric-loader" in deps else ("forge" if "forge" in deps else None)
 
-                        self.after(0, lambda: self.build_status.configure(text="Скачивание игры и модлоадера..."))
-                        minecraft_launcher_lib.install.install_minecraft_version(game_ver, self.minecraft_dir)
-                        if loader == "fabric":
-                            minecraft_launcher_lib.mod_loader.get_mod_loader("fabric").install(game_ver, self.minecraft_dir)
-                        elif loader == "forge":
-                            minecraft_launcher_lib.mod_loader.get_mod_loader("forge").install(game_ver, self.minecraft_dir)
+                    self.after(0, lambda: self.build_status.configure(text="Скачивание игры и модлоадера..."))
+                    minecraft_launcher_lib.install.install_minecraft_version(game_ver, self.minecraft_dir)
+                    if loader == "fabric":
+                        minecraft_launcher_lib.mod_loader.get_mod_loader("fabric").install(game_ver, self.minecraft_dir)
+                    elif loader == "forge":
+                        minecraft_launcher_lib.mod_loader.get_mod_loader("forge").install(game_ver, self.minecraft_dir)
 
-                        self.after(0, lambda: self.build_status.configure(text="Скачивание контента..."))
+                    self.after(0, lambda: self.build_status.configure(text="Скачивание контента..."))
+                    mods_dir = os.path.join(self.minecraft_dir, "mods")
+                    os.makedirs(mods_dir, exist_ok=True)
+                    for file_info in manifest.get("files", []):
+                        downloads = file_info.get("downloads") or []
+                        if not downloads:
+                            continue
+                        url = downloads[0]
+                        filename = os.path.basename(file_info.get("path", "")) or "mod.jar"
+                        dest = os.path.join(mods_dir, filename)
+                        try:
+                            download_file(url, dest,
+                                          expected_sha512=(file_info.get("hashes") or {}).get("sha512"))
+                        except Exception as e:
+                            print(f"[modpack] {filename}: {e}")
+
+                elif path.lower().endswith(".zip"):
+                    manifest_path = os.path.join(temp_dir, "manifest.json")
+                    if os.path.exists(manifest_path):
+                        overrides = os.path.join(temp_dir, "overrides")
+                        if os.path.exists(overrides):
+                            shutil.copytree(overrides, self.minecraft_dir, dirs_exist_ok=True)
+                        self.after(0, lambda: self.build_status.configure(
+                            text="CurseForge сборка импортирована", text_color="#3ddc84"))
+                    else:
                         mods_dir = os.path.join(self.minecraft_dir, "mods")
                         os.makedirs(mods_dir, exist_ok=True)
-                        for file_info in manifest.get("files", []):
-                            downloads = file_info.get("downloads") or []
-                            if not downloads:
-                                continue
-                            url = downloads[0]
-                            filename = os.path.basename(file_info.get("path", "")) or "mod.jar"
-                            dest = os.path.join(mods_dir, filename)
-                            try:
-                                download_file(url, dest, expected_sha512=file_info.get("hashes", {}).get("sha512"))
-                            except Exception as e:
-                                print(f"[modpack] {filename}: {e}")
+                        for root, _, files in os.walk(temp_dir):
+                            for file in files:
+                                if file.endswith(".jar"):
+                                    shutil.copy(os.path.join(root, file),
+                                                os.path.join(mods_dir, file))
+                        self.after(0, lambda: self.build_status.configure(
+                            text="Моды из ZIP скопированы!", text_color="#3ddc84"))
 
-                    elif path.endswith(".zip"):
-                        manifest_path = os.path.join(temp_dir, "manifest.json")
-                        if os.path.exists(manifest_path):
-                            overrides = os.path.join(temp_dir, "overrides")
-                            if os.path.exists(overrides):
-                                shutil.copytree(overrides, self.minecraft_dir, dirs_exist_ok=True)
-                            self.after(0, lambda: self.build_status.configure(
-                                text="CurseForge сборка импортирована", text_color="#3ddc84"))
-                        else:
-                            mods_dir = os.path.join(self.minecraft_dir, "mods")
-                            os.makedirs(mods_dir, exist_ok=True)
-                            for root, _, files in os.walk(temp_dir):
-                                for file in files:
-                                    if file.endswith(".jar"):
-                                        shutil.copy(os.path.join(root, file),
-                                                    os.path.join(mods_dir, file))
-                            self.after(0, lambda: self.build_status.configure(
-                                text="Моды из ZIP скопированы!", text_color="#3ddc84"))
-
-                self.after(0, lambda: self.build_status.configure(text="Импорт завершён!", text_color="#3ddc84"))
-                self.after(0, self._load_versions)
-            except Exception as e:
-                msg = str(e)
-                self.after(0, lambda: self.build_status.configure(text=f"Ошибка: {msg}", text_color="#ff5c5c"))
-
-        threading.Thread(target=import_thread, daemon=True).start()
+            self.after(0, lambda: self.build_status.configure(text="Импорт завершён!", text_color="#3ddc84"))
+            self.after(0, self._show_local_versions_immediately)
+            self.run_job("versions", self._load_versions_worker)
+        except Exception as e:
+            msg = str(e)
+            self.after(0, lambda: self.build_status.configure(text=f"Ошибка: {msg}", text_color="#ff5c5c"))
+        finally:
+            self.is_installing = False
 
     def _install_mod_loader(self, loader_type):
         ver = self.version_dict.get(self.build_version_var.get(), "")
         if not ver:
             self.build_status.configure(text="Выберите версию!", text_color="#ff5c5c")
             return
+        if "Snapshot" in self.build_version_var.get():
+            self.build_status.configure(text="Для снапшота модлоадер не ставится", text_color="#ff5c5c")
+            return
+        if self.is_installing or self.is_game_running:
+            self._show_toast("Дождитесь завершения текущей операции")
+            return
+        self.is_installing = True
         self.build_status.configure(text=f"Установка {loader_type}...", text_color=MUTED)
+        self.run_job("loader", self._install_mod_loader_thread, loader_type, ver)
 
-        def install():
-            try:
-                if loader_type == "fabric":
-                    minecraft_launcher_lib.mod_loader.get_mod_loader("fabric").install(ver, self.minecraft_dir)
-                elif loader_type == "forge":
-                    minecraft_launcher_lib.mod_loader.get_mod_loader("forge").install(ver, self.minecraft_dir)
-                self.after(0, lambda: self.build_status.configure(text="Установлено!", text_color="#3ddc84"))
-                self.after(0, self._load_versions)
-            except Exception as e:
-                msg = str(e)
-                self.after(0, lambda: self.build_status.configure(text=f"Ошибка: {msg}", text_color="#ff5c5c"))
-        threading.Thread(target=install, daemon=True).start()
+    def _install_mod_loader_thread(self, loader_type, ver):
+        try:
+            minecraft_launcher_lib.mod_loader.get_mod_loader(loader_type).install(ver, self.minecraft_dir)
+            self.after(0, lambda: self.build_status.configure(text="Установлено!", text_color="#3ddc84"))
+            self.after(0, self._show_local_versions_immediately)
+            self.run_job("versions", self._load_versions_worker)
+        except Exception as e:
+            msg = str(e)
+            self.after(0, lambda: self.build_status.configure(text=f"Ошибка: {msg}", text_color="#ff5c5c"))
+        finally:
+            self.is_installing = False
 
     def _delete_selected_version(self):
         ver = self.version_dict.get(self.build_version_var.get(), "")
-        if not ver or not any(x in ver.lower() for x in ("fabric", "forge", "quilt")):
+        if not ver or not any(x in ver.lower() for x in ("fabric", "forge", "quilt", "neoforge")):
             self.build_status.configure(text="Выберите модлоадер!", text_color="#ff5c5c")
+            return
+        if self.is_installing or self.is_game_running:
             return
         path = os.path.join(self.minecraft_dir, "versions", ver)
         if os.path.exists(path):
             shutil.rmtree(path, ignore_errors=True)
             self.build_status.configure(text="Удалено!", text_color="#3ddc84")
-            self._load_versions()
+            self._show_local_versions_immediately()
+            self.run_job("versions", self._load_versions_worker)
 
     # ---------- Моды (Modrinth) ----------
     def _open_mods_dir(self):
@@ -1033,39 +1292,42 @@ class FireLauncher(ctk.CTk):
         except Exception:
             pass
 
+    def _clear_mods_list(self):
+        for w in self.mods_scroll.winfo_children():
+            w.destroy()
+        self._mod_icons.clear()
+
     def _search_mods(self):
         query = self.mod_search_entry.get().strip()
         content_type = self.content_type_var.get()
-
-        for w in self.mods_scroll.winfo_children():
-            w.destroy()
+        self._clear_mods_list()
         ctk.CTkLabel(self.mods_scroll, text="Загрузка...", text_color=MUTED).pack(pady=20)
+        self.run_job("mods_search", self._search_mods_thread, query, content_type)
 
-        def fetch():
-            data = None
-            for base in (MODRINTH_API, MODRINTH_FALLBACK):
-                try:
-                    facet = f'[["project_type:{content_type}"]]'
-                    url = f"{base}/search?query={query}&limit=15&facets={facet}&index=downloads"
-                    r = requests.get(url, headers={"User-Agent": "FireLauncher/2.5.4"}, timeout=15)
-                    r.raise_for_status()
-                    data = r.json()
-                    break
-                except Exception as e:
-                    print(f"[modrinth] {base}: {e}")
-                    continue
+    def _search_mods_thread(self, query, content_type):
+        data = None
+        facet = f'[["project_type:{content_type}"]]'
+        params = {"query": query, "limit": 15, "facets": facet, "index": "downloads"}
+        for base in (MODRINTH_API, MODRINTH_FALLBACK):
+            try:
+                r = requests.get(f"{base}/search", params=params,
+                                 headers={"User-Agent": "FireLauncher/2.5.4"}, timeout=(4, 12))
+                r.raise_for_status()
+                data = r.json()
+                break
+            except Exception as e:
+                print(f"[modrinth] {base}: {e}")
+                continue
+        # удаление виджетов — только в главном потоке
+        self.after(0, lambda: self._render_mods_result(data))
 
-            for w in self.mods_scroll.winfo_children():
-                w.destroy()
-
-            if data is None:
-                self.after(0, lambda: ctk.CTkLabel(self.mods_scroll,
-                                                  text="Не удалось получить список (сеть/зеркало)",
-                                                  text_color="#ff5c5c").pack(pady=20))
-                return
-            self.after(0, lambda: self._display_mods(data.get("hits", [])))
-
-        threading.Thread(target=fetch, daemon=True).start()
+    def _render_mods_result(self, data):
+        self._clear_mods_list()
+        if data is None:
+            ctk.CTkLabel(self.mods_scroll, text="Не удалось получить список (сеть/зеркало)",
+                         text_color="#ff5c5c").pack(pady=20)
+            return
+        self._display_mods(data.get("hits", []))
 
     def _display_mods(self, mods):
         if not mods:
@@ -1079,7 +1341,7 @@ class FireLauncher(ctk.CTk):
             icon_label = ctk.CTkLabel(card, text="", width=60, height=60)
             icon_label.pack(side="left", padx=10, pady=10)
             if mod.get("icon_url"):
-                self._load_mod_icon(mod["icon_url"], card, icon_label)
+                self._load_mod_icon(mod["icon_url"], icon_label)
 
             text_frame = ctk.CTkFrame(card, fg_color="transparent")
             text_frame.pack(side="left", fill="both", expand=True, pady=10)
@@ -1094,88 +1356,100 @@ class FireLauncher(ctk.CTk):
 
             slug = mod.get("slug", "")
             ctk.CTkButton(card, text="Скачать", width=100, height=32, fg_color=ACCENT,
+                          hover_color=ACCENT_H,
                           command=lambda s=slug, t=self.content_type_var.get(): self._download_mod(s, t))\
                 .pack(side="right", padx=15)
 
-    def _load_mod_icon(self, url, card, label):
+    def _load_mod_icon(self, url, label):
         def fetch():
             try:
-                r = requests.get(url, timeout=8, headers={"User-Agent": "FireLauncher/2.5.4"})
+                r = requests.get(url, timeout=(4, 8), headers={"User-Agent": "FireLauncher/2.5.4"})
                 r.raise_for_status()
                 if len(r.content) > 2 * 1024 * 1024:
                     return
-                img = Image.open(BytesIO(r.content))
-                ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(48, 48))
-                self._mod_icons.append(ctk_img)
-                self.after(0, lambda: label.configure(image=ctk_img))
+                img = Image.open(BytesIO(r.content)).convert("RGBA")
+                self.after(0, lambda: self._apply_mod_icon(img, label))
             except Exception:
                 pass
-        threading.Thread(target=fetch, daemon=True).start()
+        self.run_job(f"icon:{url}", fetch)
+
+    def _apply_mod_icon(self, pil_img, label):
+        try:
+            if not label.winfo_exists():
+                return
+            ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(48, 48))
+            self._mod_icons.append(ctk_img)
+            label.configure(image=ctk_img, text="")
+        except Exception:
+            pass
 
     def _download_mod(self, slug, content_type):
-        def fetch():
-            try:
-                ver = self.version_dict.get(self.selected_version.get(), "")
+        ver = self.version_dict.get(self.selected_version.get(), "")
+        self.run_job(f"mod:{slug}", self._download_mod_thread, slug, content_type, ver)
 
-                loader = None
-                if content_type == "mods":
-                    lv = ver.lower()
-                    loader = "fabric" if "fabric" in lv else ("forge" if "forge" in lv else None)
-
-                match = re.search(r"(\d+\.\d+(?:\.\d+)?)", ver)
-                game_ver = match.group(1) if match else None
-
-                params = {}
-                if game_ver and content_type == "mods":
-                    params["game_versions"] = json.dumps([game_ver])
-                if loader:
-                    params["loaders"] = json.dumps([loader])
-
-                versions = None
-                for base in (MODRINTH_API, MODRINTH_FALLBACK):
-                    try:
-                        r = requests.get(f"{base}/project/{slug}/version", params=params,
-                                         headers={"User-Agent": "FireLauncher/2.5.4"}, timeout=15)
-                        r.raise_for_status()
-                        versions = r.json()
+    def _download_mod_thread(self, slug, content_type, ver):
+        try:
+            loader = None
+            if content_type == "mods":
+                lv = (ver or "").lower()
+                for name in ("fabric", "forge", "quilt", "neoforge"):
+                    if name in lv:
+                        loader = name
                         break
-                    except Exception as e:
-                        print(f"[modrinth dl] {base}: {e}")
-                        continue
 
-                if not versions:
-                    self.after(0, lambda: self._show_toast("Нет версий под эту сборку!"))
-                    return
+            match = re.search(r"(\d+\.\d+(?:\.\d+)?)", ver or "")
+            game_ver = match.group(1) if match else None
 
-                files = versions[0].get("files", [])
-                if not files:
-                    self.after(0, lambda: self._show_toast("У версии нет файлов"))
-                    return
-                f0 = files[0]
-                download_url = f0.get("url")
-                filename = f0.get("filename") or f"{slug}.jar"
-                expected = (f0.get("hashes") or {}).get("sha512")
+            params = {}
+            if game_ver and content_type == "mods":
+                params["game_versions"] = json.dumps([game_ver])
+            if loader:
+                params["loaders"] = json.dumps([loader])
 
-                folder = "mods" if content_type == "mods" else ("shaderpacks" if content_type == "shaders" else "resourcepacks")
-                dest_dir = os.path.join(self.minecraft_dir, folder)
-                os.makedirs(dest_dir, exist_ok=True)
-                dest = os.path.join(dest_dir, filename)
+            versions = None
+            for base in (MODRINTH_API, MODRINTH_FALLBACK):
+                try:
+                    r = requests.get(f"{base}/project/{slug}/version", params=params,
+                                     headers={"User-Agent": "FireLauncher/2.5.4"}, timeout=(4, 12))
+                    r.raise_for_status()
+                    versions = r.json()
+                    break
+                except Exception as e:
+                    print(f"[modrinth dl] {base}: {e}")
+                    continue
 
-                download_file(download_url, dest, expected_sha512=expected)
+            if not versions:
+                self.after(0, lambda: self._show_toast("Нет версий под эту сборку!"))
+                return
 
-                if filename.endswith(".jar") and not looks_like_jar(dest):
-                    try:
-                        os.remove(dest)
-                    except Exception:
-                        pass
-                    self.after(0, lambda: self._show_toast("Скачанный .jar битый"))
-                    return
+            files = versions[0].get("files", [])
+            if not files:
+                self.after(0, lambda: self._show_toast("У версии нет файлов"))
+                return
+            f0 = next((f for f in files if f.get("primary")), files[0])
+            download_url = f0.get("url")
+            filename = f0.get("filename") or f"{slug}.jar"
+            expected = (f0.get("hashes") or {}).get("sha512")
+            if not download_url:
+                self.after(0, lambda: self._show_toast("Нет ссылки на файл"))
+                return
 
-                self.after(0, lambda: self._show_toast(f"{filename} скачан!"))
-            except Exception as e:
-                print(f"[mod download] {e}")
-                self.after(0, lambda: self._show_toast("Ошибка скачивания"))
-        threading.Thread(target=fetch, daemon=True).start()
+            folder = "mods" if content_type == "mods" else ("shaderpacks" if content_type == "shaders" else "resourcepacks")
+            dest = os.path.join(self.minecraft_dir, folder, filename)
+            download_file(download_url, dest, expected_sha512=expected)
+
+            if filename.endswith(".jar") and not looks_like_jar(dest):
+                try:
+                    os.remove(dest)
+                except Exception:
+                    pass
+                self.after(0, lambda: self._show_toast("Скачанный .jar битый"))
+                return
+
+            self.after(0, lambda: self._show_toast(f"{filename} скачан!"))
+        except Exception as e:
+            print(f"[mod download] {e}")
+            self.after(0, lambda: self._show_toast("Ошибка скачивания"))
 
     def _show_toast(self, text):
         base_title = f"FireLauncher v{self.current_version}"
@@ -1186,90 +1460,161 @@ class FireLauncher(ctk.CTk):
     def repair_game(self):
         ver = self.version_dict.get(self.selected_version.get(), "")
         if not ver:
+            self._show_toast("Сначала выберите версию")
             return
+        if self.is_installing or self.is_game_running:
+            self._show_toast("Дождитесь завершения текущей операции")
+            return
+        self.is_installing = True
         self.desc_label.configure(text=f"Починка {ver}...", text_color=MUTED)
+        self.run_job("repair", self._repair_thread, ver)
 
-        def work():
-            removed_mods = 0
-            mods_dir = os.path.join(self.minecraft_dir, "mods")
-            if os.path.exists(mods_dir):
-                for f in os.listdir(mods_dir):
-                    if not f.endswith(".jar"):
-                        continue
-                    p = os.path.join(mods_dir, f)
-                    try:
-                        if os.path.getsize(p) < 1024 or not looks_like_jar(p):
-                            os.remove(p)
-                            removed_mods += 1
-                    except Exception:
-                        pass
+    def _repair_thread(self, ver):
+        removed_mods = 0
+        mods_dir = os.path.join(self.minecraft_dir, "mods")
+        if os.path.exists(mods_dir):
+            for f in os.listdir(mods_dir):
+                if not f.endswith(".jar"):
+                    continue
+                p = os.path.join(mods_dir, f)
+                try:
+                    if os.path.getsize(p) < 1024 or not looks_like_jar(p):
+                        os.remove(p)
+                        removed_mods += 1
+                except Exception:
+                    pass
 
+        ok = True
+        try:
+            minecraft_launcher_lib.install.install_minecraft_version(
+                ver, self.minecraft_dir, callback=self.make_install_callback())
+        except Exception as e:
+            print(f"[repair] {e}")
+            ok = False
+
+        self.is_installing = False
+        self.after(0, lambda: self._repair_done(ok, removed_mods))
+
+    def _repair_done(self, ok, removed_mods):
+        if ok:
+            self.desc_label.configure(
+                text=f"Готово. Битых модов удалено: {removed_mods}. Нажми Играть.",
+                text_color=MUTED)
+        else:
+            self.desc_label.configure(
+                text=f"Не удалось переустановить версию. Удалено модов: {removed_mods}",
+                text_color="#ff5c5c")
+
+    # ---------- Прогресс ----------
+    def make_install_callback(self, status_fn=None):
+        """Прогресс считается по реальным setMax/setProgress загрузчика."""
+        self._progress_max = 1
+        self._progress_value = 0
+
+        def set_status(t):
+            t = str(t)
+            if status_fn:
+                self.after(0, lambda: status_fn(t))
+            else:
+                self.after(0, lambda: self.desc_label.configure(text=t, text_color=MUTED))
+
+        def set_max(m):
             try:
-                minecraft_launcher_lib.install.install_minecraft_version(ver, self.minecraft_dir)
-                ok = True
-            except Exception as e:
-                print(f"[repair] {e}")
-                ok = False
+                m = int(m)
+            except Exception:
+                return
+            if m > 0:
+                self._progress_max = m
+                self._progress_value = 0
 
-            def done():
-                if ok:
-                    self.desc_label.configure(
-                        text=f"Готово. Битых модов удалено: {removed_mods}. Нажми Играть.",
-                        text_color=MUTED)
-                else:
-                    self.desc_label.configure(
-                        text=f"Не удалось переустановить версию. Удалено модов: {removed_mods}",
-                        text_color="#ff5c5c")
-            self.after(0, done)
+        def set_progress(c):
+            try:
+                c = int(c)
+            except Exception:
+                return
+            target = max(0.0, min(1.0, c / max(1, self._progress_max)))
+            if target > self._progress_target:
+                self._progress_target = target
+                self.after(0, self._kick_progress_animation)
 
-        threading.Thread(target=work, daemon=True).start()
+        return {
+            "setStatus": set_status,
+            "setMax": set_max,
+            "setProgress": set_progress,
+        }
+
+    def _kick_progress_animation(self):
+        if not self._progress_animating:
+            self._progress_animating = True
+            self._animate_progress()
 
     # ---------- Запуск игры ----------
-    def _run_game_logic(self):
+    def start_game(self):
+        if self.is_installing:
+            return
+        if self.is_game_running:
+            self._stop_game()
+            return
+        ver = self.version_dict.get(self.selected_version.get(), "")
+        if not ver:
+            self._show_toast("Выберите версию")
+            return
+        self.is_installing = True
+        self.play_btn.configure(text="Установка...", state="disabled", fg_color="#555555")
+        self.progress_label.pack(anchor="center", pady=(5, 2))
+        self.progress_bar.pack(anchor="center")
+        self._progress_target = 0.0
+        self.progress_bar.set(0)
+        self.run_job("launch", self._run_game_logic, ver)
+
+    def _stop_game(self):
+        proc = self.game_process
+        if not proc:
+            return
+        self.desc_label.configure(text="Завершение игры...", text_color=MUTED)
         try:
-            ver = self.version_dict.get(self.selected_version.get(), "")
-            if not ver:
-                raise ValueError("Версия не выбрана")
+            proc.terminate()
+        except Exception:
+            pass
 
-            self.after(0, lambda: self.progress_label.pack(anchor="center"))
-            self.after(0, lambda: self.progress_bar.pack(anchor="center"))
-            self.after(0, lambda: self.play_btn.configure(text="Установка...", state="disabled"))
-            self.is_installing = True
-            self._progress_target = 0.0
-            self.progress_bar.set(0)
+        def kill_if_alive():
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+        self.after(5000, kill_if_alive)
 
-            # Счётчик для плавного прогресса
-            self._files_downloaded = 0
-            self._approx_total_files = 80 
+    def _resolve_java(self, ver):
+        """Сначала встроенный runtime Mojang, потом системная Java."""
+        try:
+            info = minecraft_launcher_lib.runtime.get_version_runtime_information(
+                ver, self.minecraft_dir)
+        except Exception:
+            info = None
+        if info:
+            try:
+                path = minecraft_launcher_lib.runtime.get_executable_path(
+                    info["name"], self.minecraft_dir)
+                if path and os.path.isfile(path):
+                    return path
+            except Exception:
+                pass
+        try:
+            return minecraft_launcher_lib.utils.get_java_executable()
+        except Exception:
+            return "java"
 
-            def safe_status(t):
-                self.after(0, lambda: self.progress_label.configure(text=t))
-                
-                # Считаем прогресс по строкам проверки и скачивания
-                if t.startswith("Checking ") or t.startswith("Download ") or t.startswith("Extracting ") or t.startswith("Verifying "):
-                    self._files_downloaded += 1
-                    new_val = min(0.95, self._files_downloaded / self._approx_total_files)
-                    
-                    # Если прогресс вырос, запускаем плавную анимацию
-                    if new_val > self._progress_target:
-                        self._progress_target = new_val
-                        if not getattr(self, "_progress_animating", False):
-                            self._progress_animating = True
-                            self.after(0, self._animate_progress)
-
-            callback = {
-                "setStatus": safe_status,
-                "setProgress": lambda c, t=None: None,  # Игнорируем родной прогресс
-                "setMax": lambda m: None,
-            }
-            
-            minecraft_launcher_lib.install.install_minecraft_version(ver, self.minecraft_dir, callback=callback)
-
-            # Установка завершена, добиваем до 100%
+    def _run_game_logic(self, ver):
+        log_file = None
+        try:
+            minecraft_launcher_lib.install.install_minecraft_version(
+                ver, self.minecraft_dir, callback=self.make_install_callback())
             self._progress_target = 1.0
             self.after(0, lambda: self.progress_bar.set(1.0))
 
-            jvm_args = [f"-Xmx{self.ram_value.get()}G", "-Xms2G"]
+            ram = max(2, int(self.ram_value.get()))
+            jvm_args = [f"-Xmx{ram}G", f"-Xms{min(2, ram)}G"]
             extra = self.jvm_args_entry.get().strip() if hasattr(self, "jvm_args_entry") else ""
             if extra:
                 jvm_args.extend(extra.split())
@@ -1277,137 +1622,155 @@ class FireLauncher(ctk.CTk):
             if self.current_account:
                 options = {
                     "username": self.current_account["username"],
-                    "uuid": self.current_account["uuid"],
-                    "token": self.current_account["token"],
+                    "uuid": self.current_account["uuid"] or "0",
+                    "token": self.current_account["token"] or "0",
                     "jvmArguments": jvm_args,
                 }
             else:
-                options = minecraft_launcher_lib.utils.generate_test_options()
-                options["jvmArguments"] = jvm_args
+                options = {
+                    "username": "Player",
+                    "uuid": "00000000-0000-0000-0000-000000000000",
+                    "token": "0",
+                    "jvmArguments": jvm_args,
+                }
+            options["executablePath"] = self._resolve_java(ver)
+            options["gameDirectory"] = self.minecraft_dir
+            options["launcherName"] = "FireLauncher"
+            options["launcherVersion"] = self.current_version
 
-            command = minecraft_launcher_lib.command.get_minecraft_command(ver, self.minecraft_dir, options)
+            command = minecraft_launcher_lib.command.get_minecraft_command(
+                ver, self.minecraft_dir, options)
 
             if self.current_account and os.path.exists(AUTHLIB_PATH):
                 command.insert(1, f"-javaagent:{AUTHLIB_PATH}={ELY_API_ROOT}")
 
-            self.after(0, lambda: self.desc_label.configure(text="Запуск..."))
+            self.after(0, lambda: self.desc_label.configure(text="Запуск...", text_color=MUTED))
+
             log_dir = os.path.join(self.minecraft_dir, "logs")
             os.makedirs(log_dir, exist_ok=True)
             log_path = os.path.join(log_dir, "launcher_last.log")
             log_file = open(log_path, "w", encoding="utf-8", errors="replace")
-            self.game_process = subprocess.Popen(command, cwd=self.minecraft_dir,
-                                                 stdout=log_file, stderr=log_file)
 
-            started = False
-            deadline = time.time() + 10
-            while time.time() < deadline:
-                if self.game_process.poll() is not None:
-                    break
-                started = True
-                break
-            if self.game_process.poll() is None:
-                started = True
+            creationflags = 0
+            if os.name == "nt":
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-            if started and self.game_process.poll() is None:
-                self.is_game_running = True
-                self.game_start_time = time.time()
-                self.after(0, lambda: self.play_btn.configure(
-                    text="⏹ ЗАКРЫТЬ", fg_color="#ff5c5c", hover_color="#e64a19", state="normal"))
-                self.after(0, lambda: self.desc_label.configure(text="Игра запущена!", text_color="#3ddc84"))
-                self._watch_game_process()
-            else:
-                self.after(0, lambda: self.desc_label.configure(
-                    text="Игра вылетела при запуске (смотри logs/launcher_last.log)",
-                    text_color="#ff5c5c"))
-                self.after(0, lambda: self.play_btn.configure(
-                    text="▶ ИГРАТЬ", fg_color=ACCENT, hover_color=ACCENT_H, state="normal"))
-                self.is_installing = False
-                self._pulse_play_button()
+            self.game_process = subprocess.Popen(
+                command, cwd=self.minecraft_dir,
+                stdout=log_file, stderr=log_file, stdin=subprocess.DEVNULL,
+                creationflags=creationflags)
+
+            # FIX: короткая проверка старта вместо мёртвого цикла
+            time.sleep(2.0)
+            if self.game_process.poll() is not None:
+                raise RuntimeError(
+                    f"Игра вылетела при запуске (код {self.game_process.returncode}). "
+                    f"Смотри logs/launcher_last.log")
+
+            self.game_start_time = time.time()
+            self.is_game_running = True
+            self.is_installing = False
+            self.after(0, self._on_game_started)
+            self._watch_game_process(self.game_process, log_file)
+            log_file = None
+
         except Exception as e:
-            msg = str(e)
-            self.after(0, lambda: self.desc_label.configure(text=f"Ошибка: {msg}", text_color="#ff5c5c"))
-            self.after(0, lambda: self.play_btn.configure(
-                text="▶ ИГРАТЬ", fg_color=ACCENT, hover_color=ACCENT_H, state="normal"))
+            msg = str(e) or "Неизвестная ошибка"
             self.is_installing = False
-            self._pulse_play_button()
+            self.is_game_running = False
+            self.after(0, lambda: self._on_launch_failed(msg))
         finally:
-            self.is_installing = False
-            self.after(0, lambda: self.progress_bar.pack_forget())
-            self.after(0, lambda: self.progress_label.pack_forget())
+            if log_file is not None:
+                try:
+                    log_file.close()
+                except Exception:
+                    pass
+            self.after(0, self._progress_finish)
 
-    def _watch_game_process(self):
+    def _progress_finish(self):
+        self._progress_target = 1.0
+        self._kick_progress_animation()
+        self.after(600, lambda: (self.progress_bar.pack_forget(),
+                                 self.progress_label.pack_forget()))
+
+    def _on_game_started(self):
+        self.play_btn.configure(text="⏹ ЗАКРЫТЬ", fg_color="#ff5c5c",
+                                hover_color="#e64a19", state="normal")
+        self.desc_label.configure(text="Игра запущена!", text_color="#3ddc84")
+
+    def _on_launch_failed(self, msg):
+        self.play_btn.configure(text="▶ ИГРАТЬ", fg_color=ACCENT,
+                                hover_color=ACCENT_H, state="normal")
+        self.desc_label.configure(text=f"Ошибка: {msg}", text_color="#ff5c5c")
+
+    def _watch_game_process(self, proc, log_file):
         def watch():
             try:
-                if self.game_process:
-                    self.game_process.wait()
+                proc.wait()
             except Exception:
                 pass
+            finally:
+                if log_file is not None:
+                    try:
+                        log_file.close()
+                    except Exception:
+                        pass
             if self.game_start_time > 0:
                 self.total_play_time += time.time() - self.game_start_time
                 self.game_start_time = 0.0
             self.is_game_running = False
             self.is_installing = False
-            self.after(0, lambda: self.play_btn.configure(
-                text="▶ ИГРАТЬ", fg_color=ACCENT, hover_color=ACCENT_H, state="normal"))
-            self.after(0, lambda: self.desc_label.configure(text="Игра закрыта.", text_color=MUTED))
-            self.after(0, self._save_config)
-            self._pulse_play_button()
+            self.after(0, self._on_game_exit)
         threading.Thread(target=watch, daemon=True).start()
 
-    def start_game(self):
-        if self.is_installing:
-            return
-        if self.is_game_running:
-            if self.game_process:
-                try:
-                    self.game_process.terminate()
-
-                    def kill_if_alive():
-                        try:
-                            if self.game_process and self.game_process.poll() is None:
-                                self.game_process.kill()
-                        except Exception:
-                            pass
-                    self.after(5000, kill_if_alive)
-                except Exception:
-                    pass
-                self.desc_label.configure(text="Завершение игры...")
-            return
-        self.is_installing = True
-        threading.Thread(target=self._run_game_logic, daemon=True).start()
+    def _on_game_exit(self):
+        self.game_process = None
+        self.play_btn.configure(text="▶ ИГРАТЬ", fg_color=ACCENT,
+                                hover_color=ACCENT_H, state="normal")
+        self.desc_label.configure(text="Игра закрыта.", text_color=MUTED)
+        self._save_config()
 
     # ---------- Обновления ----------
     def _check_github_updates(self):
-        def fetch():
-            try:
-                url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-                r = requests.get(url, headers={"User-Agent": "FireLauncher/2.5.4"}, timeout=10)
-                if r.status_code == 200:
-                    data = r.json()
-                    latest = data.get("tag_name", "").replace("v", "")
-                    if latest and latest != self.current_version:
-                        body = data.get("body", "Нет описания.") or "Нет описания."
-                        if len(body) > 500:
-                            body = body[:500] + "..."
-                        self.after(0, lambda: self._show_update_dialog(latest, body))
-            except Exception as e:
-                print(f"[update] {e}")
-        threading.Thread(target=fetch, daemon=True).start()
+        self.run_job("update_check", self._check_github_updates_thread)
+
+    def _check_github_updates_thread(self):
+        try:
+            url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+            r = requests.get(url, headers={"User-Agent": "FireLauncher/2.5.4",
+                                           "Accept": "application/vnd.github+json"},
+                             timeout=(3, 6))
+            if r.status_code != 200:
+                return
+            data = r.json()
+            latest = (data.get("tag_name") or "").lstrip("vV").strip()
+            if not latest or latest == self.current_version:
+                return
+            body = data.get("body") or "Нет описания."
+            if len(body) > 500:
+                body = body[:500] + "..."
+            self.after(0, lambda: self._show_update_dialog(latest, body))
+        except Exception as e:
+            print(f"[update] {e}")
 
     def _show_update_dialog(self, version, changelog):
+        if self.is_installing or self.is_game_running:
+            return
         dlg = ctk.CTkToplevel(self)
         dlg.title("Доступно обновление!")
         dlg.geometry("600x450")
         dlg.configure(fg_color=BG_DARK)
         dlg.transient(self)
-        dlg.grab_set()
-        
-        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
-        
-        dlg.update_idletasks()
-        x = (dlg.winfo_screenwidth() // 2) - 300
-        y = (dlg.winfo_screenheight() // 2) - 225
-        dlg.geometry(f"+{x}+{y}")
+
+        def on_close():
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", on_close)
+        dlg.after(250, lambda: self._safe_lift(dlg))
 
         ctk.CTkLabel(dlg, text=f"🔥 Вышла новая версия: v{version}",
                      font=("Segoe UI", 24, "bold"), text_color=ACCENT).pack(pady=(30, 10))
@@ -1423,13 +1786,22 @@ class FireLauncher(ctk.CTk):
         btn_frame = ctk.CTkFrame(dlg, fg_color="transparent")
         btn_frame.pack(fill="x", padx=30, pady=20)
         ctk.CTkButton(btn_frame, text="Позже", fg_color="#333333", hover_color="#444444",
-                      width=120, height=40, command=dlg.destroy).pack(side="left")
+                      width=120, height=40, command=on_close).pack(side="left")
 
         def download():
             webbrowser.open(f"https://github.com/{GITHUB_REPO}/releases/latest")
-            dlg.destroy()
+            on_close()
         ctk.CTkButton(btn_frame, text="📥 Скачать обновление", fg_color=ACCENT, hover_color=ACCENT_H,
                       width=200, height=40, command=download).pack(side="right")
+
+    @staticmethod
+    def _safe_lift(win):
+        try:
+            if win.winfo_exists():
+                win.lift()
+                win.focus_set()
+        except Exception:
+            pass
 
     def _update_notes(self, text):
         self.notes_textbox.configure(state="normal")
